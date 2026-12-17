@@ -16,16 +16,21 @@ export class TelebirrProxyTimeoutError extends Error {
 
 // Keep retries very small in production to avoid long request times on Render/other hosts.
 // Can still be overridden via VERIFY_RETRY_COUNT / VERIFY_RETRY_DELAY_MS env vars if needed.
-const VERIFY_RETRY_COUNT = parseInt(process.env.VERIFY_RETRY_COUNT || "2", 10);
-const VERIFY_RETRY_DELAY_MS = parseInt(process.env.VERIFY_RETRY_DELAY_MS || "1500", 10);
+const VERIFY_RETRY_COUNT = parseInt(process.env.VERIFY_RETRY_COUNT || "3", 10);
+const VERIFY_RETRY_DELAY_MS = parseInt(process.env.VERIFY_RETRY_DELAY_MS || "500", 10);
 
-// Per-request network timeout. Fail fast so a slow Telebirr does not pin the caller for a minute.
-const FETCH_TIMEOUT_MS = parseInt(process.env.TELEBIRR_FETCH_TIMEOUT_MS || "15000", 10);
+// Per-request network timeout. Telebirr answers in under a second, but some lookups hang; cut those short and retry.
+const FETCH_TIMEOUT_MS = parseInt(process.env.TELEBIRR_FETCH_TIMEOUT_MS || "6000", 10);
 
 // Limit simultaneous Telebirr lookups; extra requests wait briefly in a queue, then get rejected (HTTP 503).
 const MAX_CONCURRENT_LOOKUPS = parseInt(process.env.TELEBIRR_MAX_CONCURRENT || "10", 10);
 const MAX_QUEUED_LOOKUPS = parseInt(process.env.TELEBIRR_MAX_QUEUE || "50", 10);
 const QUEUE_WAIT_TIMEOUT_MS = parseInt(process.env.TELEBIRR_QUEUE_WAIT_MS || "20000", 10);
+
+// Telebirr answers "This request is not correct" (in about 0.2s) when the receipt number does not exist.
+// That is a final answer: retrying or opening a browser cannot change it, so the lookup stops there.
+const RECEIPT_NOT_FOUND = Symbol("RECEIPT_NOT_FOUND");
+type NotFound = typeof RECEIPT_NOT_FOUND;
 
 export class TelebirrBusyError extends Error {
     code = "VERIFIER_BUSY";
@@ -545,7 +550,7 @@ function parseTelebirrJson(jsonData: any): TelebirrReceipt | null {
  * @param baseUrl The base URL to fetch the receipt from
  * @returns The scraped receipt data or null if failed
  */
-async function fetchFromPrimarySource(reference: string, baseUrl: string): Promise<TelebirrReceipt | null> {
+async function fetchFromPrimarySource(reference: string, baseUrl: string): Promise<TelebirrReceipt | null | NotFound> {
     const url = `${baseUrl}${reference}`;
 
     try {
@@ -556,6 +561,11 @@ async function fetchFromPrimarySource(reference: string, baseUrl: string): Promi
         }
         const response = await axios.get(url, { timeout: FETCH_TIMEOUT_MS, proxy });
         logger.debug(`Received response with status: ${response.status}`);
+
+        if (typeof response.data === "string" && /This request is not correct/i.test(response.data)) {
+            logger.info(`Telebirr has no receipt for reference: ${reference}`);
+            return RECEIPT_NOT_FOUND;
+        }
 
         const extractedData = scrapeTelebirrReceipt(response.data);
 
@@ -777,13 +787,14 @@ async function fetchFromProxySource(reference: string, proxyUrl: string): Promis
 }
 
 async function attemptFetch(
-    fetcher: (reference: string, url: string) => Promise<TelebirrReceipt | null>,
+    fetcher: (reference: string, url: string) => Promise<TelebirrReceipt | null | NotFound>,
     reference: string,
     url: string,
     label: string
-): Promise<TelebirrReceipt | null> {
+): Promise<TelebirrReceipt | null | NotFound> {
     for (let attempt = 1; attempt <= VERIFY_RETRY_COUNT; attempt++) {
         const result = await fetcher(reference, url);
+        if (result === RECEIPT_NOT_FOUND) return RECEIPT_NOT_FOUND;
         if (result && isValidReceipt(result)) {
             return result;
         }
@@ -813,7 +824,15 @@ export async function verifyTelebirr(reference: string): Promise<TelebirrReceipt
     const run = async (): Promise<TelebirrReceipt | null> => {
         await acquireLookupSlot();
         try {
-            return await verifyTelebirrUncached(reference);
+            let result = await verifyTelebirrUncached(reference);
+            // Players type the letter O for the digit 0. Receipt numbers are checked against our own account
+            // afterwards, so trying the zero version is safe.
+            const zeroVersion = reference.replace(/O/gi, "0");
+            if (result === RECEIPT_NOT_FOUND && zeroVersion !== reference) {
+                logger.info(`Trying ${zeroVersion} (letter O as zero) for reference: ${reference}`);
+                result = await verifyTelebirrUncached(zeroVersion);
+            }
+            return result === RECEIPT_NOT_FOUND ? null : result;
         } finally {
             releaseLookupSlot();
         }
@@ -831,7 +850,7 @@ export async function verifyTelebirr(reference: string): Promise<TelebirrReceipt
     }
 }
 
-async function verifyTelebirrUncached(reference: string): Promise<TelebirrReceipt | null> {
+async function verifyTelebirrUncached(reference: string): Promise<TelebirrReceipt | null | NotFound> {
     const primaryUrl = "https://transactioninfo.ethiotelecom.et/receipt/";
     // Optional: the old default (payment-verify.pinael.com) no longer resolves, so the proxy step runs only when configured.
     const fallbackUrl = process.env.TELEBIRR_FALLBACK_URL;
@@ -841,7 +860,7 @@ async function verifyTelebirrUncached(reference: string): Promise<TelebirrReceip
     // Step 0: Bright Data Web Unlocker (Ethiopian exit IP) — preferred when enabled.
     if (process.env.BRIGHT_DATA_UNLOCKER_TOKEN && process.env.BRIGHT_DATA_UNLOCKER_ZONE) {
         const unlockerResult = await attemptFetch(fetchFromWebUnlocker, reference, primaryUrl, "bright data web unlocker");
-        if (unlockerResult && isValidReceipt(unlockerResult)) {
+        if (typeof unlockerResult === "object" && unlockerResult && isValidReceipt(unlockerResult)) {
             logger.info(`Successfully verified Telebirr receipt via Bright Data Web Unlocker for reference: ${reference}`);
             return unlockerResult;
         }
@@ -851,6 +870,7 @@ async function verifyTelebirrUncached(reference: string): Promise<TelebirrReceip
     // Step 1: Direct axios fetch
     if (!skipPrimary) {
         const primaryResult = await attemptFetch(fetchFromPrimarySource, reference, primaryUrl, "primary source");
+        if (primaryResult === RECEIPT_NOT_FOUND) return RECEIPT_NOT_FOUND;
         if (primaryResult && isValidReceipt(primaryResult)) return primaryResult;
         logger.warn(`Primary Telebirr verification failed for reference: ${reference}. Trying Puppeteer...`);
     } else {
@@ -860,7 +880,7 @@ async function verifyTelebirrUncached(reference: string): Promise<TelebirrReceip
     // Step 2: Puppeteer fallback (shared browser, blocked resources)
     if (!isCloudflareRuntime) {
         const puppeteerResult = await attemptFetch(fetchFromPuppeteer, reference, primaryUrl, "puppeteer");
-        if (puppeteerResult && isValidReceipt(puppeteerResult)) {
+        if (typeof puppeteerResult === "object" && puppeteerResult && isValidReceipt(puppeteerResult)) {
             logger.info(`Successfully verified Telebirr receipt via Puppeteer for reference: ${reference}`);
             return puppeteerResult;
         }
@@ -872,7 +892,7 @@ async function verifyTelebirrUncached(reference: string): Promise<TelebirrReceip
     // Step 3: Fallback proxy (only when TELEBIRR_FALLBACK_URL is set)
     if (fallbackUrl) {
         const fallbackResult = await attemptFetch(fetchFromProxySource, reference, fallbackUrl, "fallback proxy");
-        if (fallbackResult && isValidReceipt(fallbackResult)) {
+        if (typeof fallbackResult === "object" && fallbackResult && isValidReceipt(fallbackResult)) {
             logger.info(`Successfully verified Telebirr receipt using fallback proxy for reference: ${reference}`);
             return fallbackResult;
         }
